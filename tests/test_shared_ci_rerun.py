@@ -667,6 +667,7 @@ ARM = "Build and push image (aarch64)"
             ["contract"],
         ),
         (TITLE.format(X86), None, [X86]),
+        (TITLE.format("`Canary`"), None, ["Canary"]),
         (
             TITLE.format("contract"),
             "Check: whether the host answers again.\n",
@@ -685,6 +686,7 @@ ARM = "Build and push image (aarch64)"
         "utah-packages-1470",
         "utah-2436-title",
         "empty-body-title",
+        "backticked-title",
         "prose-check-line-title",
     ],
 )

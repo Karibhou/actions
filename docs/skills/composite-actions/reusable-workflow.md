@@ -147,8 +147,9 @@ How it decides:
   section. The bullet marker may be missing when a backticked name follows (`**Check:** ...`).
   A line can list several backticked names joined by commas or `and`; the list ends at the first
   other text, so a trailing note (``red on `main`, ...``) adds no name.
-- If the body names no check, the title does: `[shared-ci] CHECK failing across OWNER/REPO`. An
-  incident with no name in either place is skipped with a `::warning::` giving its number.
+- If the body names no check, the title does: `[shared-ci] CHECK failing across OWNER/REPO`,
+  with or without backticks around the name. An incident with no name in either place is skipped
+  with a `::warning::` giving its number.
 - Each listed check is judged on its own. Its outage is over only when its newest completed run
   on the default branch started after the issue opened and concluded `success`. Runs are read
   from every default-branch commit since the issue opened (up to the newest 100) and from the

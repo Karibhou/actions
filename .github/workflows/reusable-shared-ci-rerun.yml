@@ -118,7 +118,8 @@ jobs:
                  | names("[,;].*$"));
 
               def title_check:
-                capture("^\\[shared-ci\\]\\s*(?<name>.*\\S)\\s+failing across\\s+\\S+/\\S+\\s*$").name;
+                capture("^\\[shared-ci\\]\\s*(?<name>.*\\S)\\s+failing across\\s+\\S+/\\S+\\s*$").name
+                | gsub("`"; "") | select(. != "");
 
               def unique_in_order:
                 reduce .[] as $name ([]; if index([$name]) then . else . + [$name] end);
