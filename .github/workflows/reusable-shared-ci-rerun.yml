@@ -9,7 +9,7 @@ name: Reusable — Re-run failed PR checks after shared-CI incidents
 #
 # A workflow's own GITHUB_TOKEN can re-run jobs in its own repository, so this
 # reusable workflow needs no App and no secrets. A caller in each repository runs
-# it hourly; it re-runs the failed check on every open PR whose failure completed
+# it hourly; it re-runs the failed checks on every open PR whose failure completed
 # after the outage opened and leaves one marker comment per PR per incident. It
 # never closes or comments on the incident itself.
 #
@@ -70,13 +70,17 @@ jobs:
           fi
 
           # Open incidents are issues authored by hivecommons-hive whose title
-          # starts with [shared-ci]. The check they broke is the body's
-          # "- Check:" bullet, with backticks stripped and any trailing note
-          # ("red on main, ...") dropped; older incidents without that bullet
-          # fall back to the first bullet of "## Affected checks".
+          # starts with [shared-ci]. The checks they broke are named by:
+          #   1. "- Check:", "- Checks:", "- Failing check:" or "- Failing checks:"
+          #      lines (also without the bullet when a backticked name follows),
+          #      plus every bullet of "## Affected checks";
+          #   2. if neither names one, the title:
+          #      "[shared-ci] CHECK failing across OWNER/REPO".
+          # A line can list several backticked names. The list ends at the first
+          # other text, so a trailing note ("red on `main`, ...") adds no name.
           INCIDENTS=$(gh api --paginate \
             "repos/$REPO/issues?state=open&creator=app/hivecommons-hive&per_page=100" \
-            | jq -r '
+            | jq -c '
               def section($name):
                 split("\n")
                 | reduce .[] as $line (
@@ -86,40 +90,49 @@ jobs:
                     elif (.inside and ($line | test("^##\\s"))) then .done = true
                     elif .inside then .lines += [$line]
                     else . end)
-                | .lines | join("\n");
+                | .lines;
 
-              def check_name:
-                sub("^[[:space:]]*[-*][[:space:]]+Check:[[:space:]]*"; "")
-                | sub("[[:space:]]+$"; "")
-                | (([capture("^`(?<name>[^`]+)`")] | .[0].name)
-                   // (sub("[,;(].*$"; "") | sub("[[:space:]]+$"; "")));
+              # Names at the start of the input: a list of backticked names, or
+              # else the plain text up to the first $note match.
+              def names($note):
+                if test("^`[^`]+`") then
+                  capture("^(?<list>`[^`]+`(?:\\)?\\s*(?:[,;&+]\\s*(?:and\\s+)?|\\(?and\\s+)`[^`]+`)*)").list
+                  | scan("`([^`]+)`") | .[0]
+                else
+                  gsub("`"; "") | sub($note; "")
+                end
+                | sub("^\\s+"; "") | sub("\\s+$"; "")
+                | select(. != "");
 
-              def affected_check:
-                (.body // "") as $body
-                | ($body
-                   | split("\n")
-                   | map(select(test("^[[:space:]]*[-*][[:space:]]+Check:[[:space:]]*")))
-                   | (.[0] // "")) as $bullet
-                | if $bullet != "" then ($bullet | check_name)
-                  else
-                    ($body
-                     | section("Affected checks")
-                     | split("\n")
-                     | map(select(test("^[[:space:]]*[-*][[:space:]]")))
-                     | (.[0] // "")
-                     | sub("^[[:space:]]*[-*][[:space:]]+"; "")
-                     | gsub("`"; "")
-                     | sub("[,;].*$"; "")
-                     | sub("[[:space:]]+$"; ""))
-                  end;
+              def check_label: "\\**(?:failing\\s+)?checks?\\**:\\**\\s*";
+
+              def body_checks:
+                (split("\n")[]
+                 | select(test("^\\s*[-*]\\s+" + check_label; "i")
+                          or test("^\\s*" + check_label + "`"; "i"))
+                 | sub("^\\s*(?:[-*]\\s+)?" + check_label; ""; "i")
+                 | names("[,;(].*$")),
+                (section("Affected checks")[]
+                 | select(test("^\\s*[-*]\\s"))
+                 | sub("^\\s*[-*]\\s+"; "")
+                 | names("[,;].*$"));
+
+              def title_check:
+                capture("^\\[shared-ci\\]\\s*(?<name>.*\\S)\\s+failing across\\s+\\S+/\\S+\\s*$").name;
+
+              def unique_in_order:
+                reduce .[] as $name ([]; if index([$name]) then . else . + [$name] end);
 
               .[]
               | select(.pull_request == null)
               | select(.user.login == "hivecommons-hive[bot]")
               | select(.title | startswith("[shared-ci]"))
-              | (affected_check) as $check
-              | select($check != "")
-              | [.number, .created_at, $check] | @tsv
+              | ([(.body // "") | body_checks] | unique_in_order) as $named
+              | {
+                  number,
+                  created_at,
+                  checks: (if $named != [] then $named else [.title | title_check] end)
+                }
             ')
 
           if [ -z "$INCIDENTS" ]; then
@@ -130,11 +143,19 @@ jobs:
           PRS=$(gh pr list --repo "$REPO" --state open --limit 1000 \
             --json number,headRefOid)
 
-          while IFS=$'\t' read -r INCIDENT CREATED CHECK; do
-            [ -n "${INCIDENT:-}" ] || continue
-            echo "Incident #$INCIDENT: check '$CHECK' (opened $CREATED)"
+          while IFS= read -r INCIDENT_JSON; do
+            INCIDENT=$(jq -r '.number' <<<"$INCIDENT_JSON")
+            CREATED=$(jq -r '.created_at' <<<"$INCIDENT_JSON")
+            mapfile -t CHECKS < <(jq -r '.checks[]' <<<"$INCIDENT_JSON")
+            if [ "${#CHECKS[@]}" -eq 0 ]; then
+              warn "Incident #$INCIDENT names no check in its body or title; skipping it"
+              continue
+            fi
+            for CHECK in "${CHECKS[@]}"; do
+              echo "Incident #$INCIDENT: check '$CHECK' (opened $CREATED)"
+            done
 
-            # Runs of the check on every default-branch commit since the
+            # Runs of each check on every default-branch commit since the
             # incident opened, plus the commit that was the tip when it opened
             # (where a plain re-run recovers), so a later push does not hide the
             # run that first proved recovery. With no commits, the tip carries them.
@@ -154,42 +175,61 @@ jobs:
               | jq -rs '[.[][].sha] | unique | .[]')
             [ -n "$SHAS" ] || SHAS=$DEFAULT_BRANCH
 
-            RUN_PAGES=''
-            for SHA in $SHAS; do
-              if ! SHA_RUNS=$(gh api --method GET \
-                "repos/$REPO/commits/$SHA/check-runs" \
-                -f "check_name=$CHECK" -f "per_page=100"); then
-                RUN_PAGES=''
-                break
+            # Each check recovers on its own. PROVEN_AT and PROVEN_STARTED run
+            # parallel to CHECKS and stay empty for a check not proven over.
+            PROVEN_AT=()
+            PROVEN_STARTED=()
+            RECOVERED=0
+            for I in "${!CHECKS[@]}"; do
+              CHECK=${CHECKS[$I]}
+              PROVEN_AT[I]=''
+              PROVEN_STARTED[I]=''
+
+              RUN_PAGES=''
+              for SHA in $SHAS; do
+                if ! SHA_RUNS=$(gh api --method GET \
+                  "repos/$REPO/commits/$SHA/check-runs" \
+                  -f "check_name=$CHECK" -f "per_page=100"); then
+                  RUN_PAGES=''
+                  break
+                fi
+                RUN_PAGES+="$SHA_RUNS"$'\n'
+              done
+              if [ -z "$RUN_PAGES" ]; then
+                warn "Could not read check runs for '$CHECK' on $DEFAULT_BRANCH; skipping it for incident #$INCIDENT"
+                continue
               fi
-              RUN_PAGES+="$SHA_RUNS"$'\n'
+              RUNS=$(jq -cs '[.[].check_runs[]?]' <<<"$RUN_PAGES")
+
+              # The outage is over for this check only when the newest completed
+              # run started after the incident opened concluded success. It ended
+              # where the trailing run of successes begins: that first success's
+              # completed_at is the proof timestamp, and its started_at bounds
+              # which PR failures the incident can explain. Later successes on
+              # main must not move the bound forward.
+              PROVEN=$(jq -r --arg since "$CREATED" '
+                [ .[]
+                  | select(.status == "completed" and (.started_at // "") > $since) ]
+                | sort_by(.started_at // "") as $runs
+                | select(($runs | length) > 0 and ($runs | last | .conclusion) == "success")
+                | ([ range(0; $runs | length)
+                     | select($runs[.].conclusion != "success") ] | last // -1) as $miss
+                | $runs[$miss + 1]
+                | [(.completed_at // .started_at // ""), (.started_at // "")]
+                | @tsv
+              ' <<<"$RUNS")
+              IFS=$'\t' read -r AT STARTED <<<"$PROVEN"
+
+              if [ -z "$AT" ] || [ -z "$STARTED" ]; then
+                echo "Incident #$INCIDENT is not over for '$CHECK'."
+                continue
+              fi
+              PROVEN_AT[I]=$AT
+              PROVEN_STARTED[I]=$STARTED
+              RECOVERED=$((RECOVERED + 1))
             done
-            if [ -z "$RUN_PAGES" ]; then
-              warn "Could not read check runs for '$CHECK' on $DEFAULT_BRANCH; skipping incident #$INCIDENT"
-              continue
-            fi
-            RUNS=$(jq -cs '[.[].check_runs[]?]' <<<"$RUN_PAGES")
 
-            # The incident is over only when the newest completed run started
-            # after the incident opened concluded success. The outage ended
-            # where the trailing run of successes begins: that first success's
-            # completed_at is the proof timestamp, and its started_at bounds
-            # which PR failures the incident can explain. Later successes on
-            # main must not move the bound forward.
-            PROVEN=$(jq -r --arg since "$CREATED" '
-              [ .[]
-                | select(.status == "completed" and (.started_at // "") > $since) ]
-              | sort_by(.started_at // "") as $runs
-              | select(($runs | length) > 0 and ($runs | last | .conclusion) == "success")
-              | ([ range(0; $runs | length)
-                   | select($runs[.].conclusion != "success") ] | last // -1) as $miss
-              | $runs[$miss + 1]
-              | [(.completed_at // .started_at // ""), (.started_at // "")]
-              | @tsv
-            ' <<<"$RUNS")
-            IFS=$'\t' read -r PROVEN PROVEN_STARTED <<<"$PROVEN"
-
-            if [ -z "$PROVEN" ] || [ -z "$PROVEN_STARTED" ]; then
+            if [ "$RECOVERED" -eq 0 ]; then
               echo "Incident #$INCIDENT is not over; skipping."
               continue
             fi
@@ -210,53 +250,97 @@ jobs:
                 continue
               fi
 
-              if ! PR_RUNS=$(gh api --method GET \
-                "repos/$REPO/commits/$HEAD/check-runs" \
-                -f "check_name=$CHECK" -f "per_page=100"); then
-                warn "Could not read '$CHECK' check runs for PR #$PR; skipping"
-                continue
-              fi
+              # Collect the runs of every check before re-running any: the marker
+              # covers the whole incident, and checks can share one run.
+              # RUN_IDS runs parallel to CHECKS. UNFINISHED means a later pass
+              # still has work on this PR, so the marker must wait.
+              RUN_IDS=()
+              UNFINISHED=false
+              for I in "${!CHECKS[@]}"; do
+                CHECK=${CHECKS[$I]}
+                RUN_IDS[I]=''
 
-              # Only a failure completed after the incident opened and started
-              # before the default-branch success that proved it over is ours: a
-              # failure from before the incident belongs to an older one, a
-              # failure that started after the outage ended is ordinary, and a
-              # pass or a pending run needs nothing.
-              RUN=$(jq -c --arg since "$CREATED" --arg before "$PROVEN_STARTED" '
-                ([ .check_runs[]? ] | sort_by(.started_at // "") | last) as $run
-                | if $run != null
-                     and $run.conclusion == "failure"
-                     and (($run.completed_at // "") > $since)
-                     and (($run.started_at // "") != "")
-                     and ($run.started_at < $before)
-                  then $run
-                  else null
-                  end
-              ' <<<"$PR_RUNS")
+                if ! PR_RUNS=$(gh api --method GET \
+                  "repos/$REPO/commits/$HEAD/check-runs" \
+                  -f "check_name=$CHECK" -f "per_page=100"); then
+                  warn "Could not read '$CHECK' check runs for PR #$PR; skipping"
+                  continue 2
+                fi
 
-              if [ "$RUN" = "null" ]; then
-                continue
-              fi
+                # Only a failure completed after the incident opened and started
+                # before the default-branch success that proved it over is ours: a
+                # failure from before the incident belongs to an older one, a
+                # failure that started after the outage ended is ordinary, and a
+                # pass or a pending run needs nothing. With no such success yet
+                # there is no upper bound, and the failure waits for one.
+                RUN=$(jq -c --arg since "$CREATED" --arg before "${PROVEN_STARTED[$I]}" '
+                  ([ .check_runs[]? ] | sort_by(.started_at // "") | last) as $run
+                  | if $run != null
+                       and $run.conclusion == "failure"
+                       and (($run.completed_at // "") > $since)
+                       and (($run.started_at // "") != "")
+                       and ($before == "" or $run.started_at < $before)
+                    then $run
+                    else null
+                    end
+                ' <<<"$PR_RUNS")
 
-              RUN_ID=$(jq -r '
-                (.details_url // "")
-                | try capture("/actions/runs/(?<id>[0-9]+)") catch null
-                | if . == null then empty else .id end
-              ' <<<"$RUN")
+                if [ "$RUN" = "null" ]; then
+                  continue
+                fi
 
-              if [ -z "$RUN_ID" ]; then
-                warn "PR #$PR: '$CHECK' has no single Actions run in details_url; skipping"
-                continue
-              fi
+                if [ -z "${PROVEN_STARTED[$I]}" ]; then
+                  echo "PR #$PR: '$CHECK' failed but has not recovered on $DEFAULT_BRANCH yet."
+                  UNFINISHED=true
+                  continue
+                fi
 
-              if ! gh run rerun "$RUN_ID" --failed -R "$REPO"; then
-                warn "PR #$PR: GitHub refused to re-run run $RUN_ID (already queued or too old); skipping"
+                RUN_ID=$(jq -r '
+                  (.details_url // "")
+                  | try capture("/actions/runs/(?<id>[0-9]+)") catch null
+                  | if . == null then empty else .id end
+                ' <<<"$RUN")
+
+                if [ -z "$RUN_ID" ]; then
+                  warn "PR #$PR: '$CHECK' has no single Actions run in details_url; skipping"
+                  continue
+                fi
+                RUN_IDS[I]=$RUN_ID
+              done
+
+              # Re-run each distinct run once, and note which checks that covered.
+              declare -A RESULT=()
+              NAMES=''
+              PROOF=''
+              for I in "${!CHECKS[@]}"; do
+                RUN_ID=${RUN_IDS[$I]}
+                [ -n "$RUN_ID" ] || continue
+                if [ -z "${RESULT[$RUN_ID]:-}" ]; then
+                  if gh run rerun "$RUN_ID" --failed -R "$REPO"; then
+                    RESULT[$RUN_ID]=ok
+                  else
+                    RESULT[$RUN_ID]=refused
+                    UNFINISHED=true
+                    warn "PR #$PR: GitHub refused to re-run run $RUN_ID (already queued or too old); skipping"
+                  fi
+                fi
+                [ "${RESULT[$RUN_ID]}" = ok ] || continue
+                NAMES+="${NAMES:+, }\`${CHECKS[$I]}\`"
+                PROOF+="${PROOF:+, }\`${CHECKS[$I]}\` passed on $DEFAULT_BRANCH at ${PROVEN_AT[$I]}"
+              done
+
+              [ -n "$NAMES" ] || continue
+
+              # Without the marker the next pass looks at this PR again. It does
+              # not repeat the re-runs above: those now start after the recovery.
+              if [ "$UNFINISHED" = true ]; then
+                echo "PR #$PR: re-ran $NAMES; other checks of incident #$INCIDENT are still to do."
                 continue
               fi
 
               if ! gh pr comment "$PR" --repo "$REPO" --body "$MARKER
-          Re-ran the failed \`$CHECK\` jobs after shared-CI incident #$INCIDENT ended (\`$CHECK\` passed on $DEFAULT_BRANCH at $PROVEN)."; then
-                warn "PR #$PR: re-ran run $RUN_ID but could not post the marker comment"
+          Re-ran the failed $NAMES jobs after shared-CI incident #$INCIDENT ended ($PROOF)."; then
+                warn "PR #$PR: re-ran $NAMES but could not post the marker comment"
               fi
             done < <(jq -r '.[] | [.number, .headRefOid] | @tsv' <<<"$PRS")
           done <<<"$INCIDENTS"
