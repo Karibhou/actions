@@ -11,8 +11,12 @@ Covered contract:
 * an incident whose check has not passed on the default branch yet is skipped,
 * an incident that ended re-runs the failed jobs of a PR failed after it opened,
   and leaves the ``<!-- hive-shared-ci-rerun-<n> -->`` marker comment,
-* the check name comes from the tracker's ``- Check:`` bullet, with a trailing
-  note dropped, and from ``## Affected checks`` for older incidents,
+* the check names come from the ``Check:``, ``Checks:``, ``Failing check:`` and
+  ``Failing checks:`` lines, with a trailing note dropped, and from every bullet
+  of ``## Affected checks``; without any, the title names the check, and an
+  incident that names none at all is skipped with a warning,
+* each listed check recovers on its own, a run shared by several checks is
+  re-run once, and the marker waits while a listed check still has work left,
 * a PR already carrying that marker is skipped,
 * a PR whose check failed before the incident, or passed, is skipped,
 * recovery is bounded by the first pass of the default branch's trailing green
@@ -88,7 +92,10 @@ if args[0] == "api":
             fail(f"HTTP 502: fake outage for {url}")
     if "/commits/" in url and url.endswith("/check-runs"):
         ref = url.split("/commits/", 1)[1].rsplit("/check-runs", 1)[0]
-        emit({"check_runs": fixtures["check_runs"].get(ref, [])})
+        # A fixture run without a name answers for every check.
+        name = next(a.split("=", 1)[1] for a in args if a.startswith("check_name="))
+        runs = fixtures["check_runs"].get(ref, [])
+        emit({"check_runs": [run for run in runs if run.get("name", name) == name]})
     if url.endswith("/commits"):
         if any(arg.startswith("until=") for arg in args):
             emit(fixtures.get("base_commit", []))
@@ -148,6 +155,7 @@ def incident(
     author: str = "hivecommons-hive[bot]",
     created: str = INCIDENT_CREATED,
     body: str | None = None,
+    title: str = f"[shared-ci] {CHECK} failing on every PR",
 ) -> dict:
     if body is None:
         body = (
@@ -160,7 +168,7 @@ def incident(
         )
     return {
         "number": number,
-        "title": f"[shared-ci] {CHECK} failing on every PR",
+        "title": title,
         "body": body,
         "created_at": created,
         "user": {"login": author},
@@ -599,57 +607,225 @@ def test_shared_ci_issue_from_another_author_is_ignored(tmp_path: Path):
     assert result.comments == []
 
 
+TITLE = "[shared-ci] {} failing across projectbluefin/example"
+X86 = "Build and push image (x86_64)"
+ARM = "Build and push image (aarch64)"
+
+
+# The wordings are copied from real incidents, named in the ids.
 @pytest.mark.parametrize(
-    ("body", "check"),
+    ("title", "body", "checks"),
     [
         (
+            TITLE.format("other"),
             "<!-- hive-shared-ci-tracker -->\n\n### Evidence\n\n"
             "- Check: `Canary`, red on `main` and PRs #1, #2.\n",
-            "Canary",
+            ["Canary"],
         ),
         (
-            "## Evidence\n\nRekor is down.\n\n## Affected checks\n\n- `Canary`\n",
-            "Canary",
+            TITLE.format("other"),
+            "- Check: `pass1 / publish / publish`\r\n"
+            "- Open pull requests failing it (4): #1409\r\n",
+            ["pass1 / publish / publish"],
         ),
         (
-            "## Affected checks\n\n"
-            "- `pass1 / publish / publish`, `pass1 / publish0 / publish`\n",
-            "pass1 / publish / publish",
+            TITLE.format("other"),
+            "### Evidence\n\n- Failing check: `prow / prow`, scheduled runs on "
+            "`main` at `2ddad4bb`: [1](https://example.com) (20:12 UTC).\n",
+            ["prow / prow"],
+        ),
+        (
+            TITLE.format(X86),
+            f"### Evidence\n\n- Failing checks: `{X86}`, `{ARM}`\n"
+            "- Same failure on open PRs: #1854\n",
+            [X86, ARM],
+        ),
+        (TITLE.format("other"), "- Checks: `a` and `b`\n", ["a", "b"]),
+        (TITLE.format("other"), "- Check: Canary, red on main\n", ["Canary"]),
+        (
+            # The title spells this name with plain hyphens.
+            TITLE.format("E2E - common suite / e2e / GNOME - common"),
+            "**Check:** `E2E \u2014 common suite / e2e / GNOME \u2014 common`\n",
+            ["E2E \u2014 common suite / e2e / GNOME \u2014 common"],
+        ),
+        (
+            TITLE.format(X86),
+            f"Check: `{X86}` (and `{ARM}`), workflow `Build`.\n",
+            [X86, ARM],
+        ),
+        (
+            TITLE.format("Canary"),
+            "## Evidence\n\nRekor is down.\n\n## Affected checks\n\n- `Canary`\n"
+            "- `pass1 / publish / publish`, `pass1 / publish0 / publish`\n\n"
+            "## Next step\n\n- `unrelated`\n",
+            ["Canary", "pass1 / publish / publish", "pass1 / publish0 / publish"],
+        ),
+        (
+            TITLE.format("contract"),
+            "| Where | Failing check |\n|---|---|\n| #2430 | `image (main)` |\n\n"
+            "- `contract` passes on `testing`.\n",
+            ["contract"],
+        ),
+        (TITLE.format(X86), None, [X86]),
+        (
+            TITLE.format("contract"),
+            "Check: whether the host answers again.\n",
+            ["contract"],
         ),
     ],
-    ids=["tracker-with-note", "affected-checks-section", "several-checks-on-one-bullet"],
+    ids=[
+        "tracker-with-note",
+        "utah-packages-1476",
+        "common-2038",
+        "common-1878",
+        "checks-joined-by-and",
+        "no-backticks",
+        "common-1843",
+        "common-1803",
+        "utah-packages-1470",
+        "utah-2436-title",
+        "empty-body-title",
+        "prose-check-line-title",
+    ],
 )
-def test_affected_check_is_read_from_each_incident_body_format(
-    tmp_path: Path, body: str, check: str
+def test_checks_are_read_from_each_incident_format(
+    tmp_path: Path, title: str, body: str | None, checks: list[str]
 ):
     result = run_workflow(
         tmp_path,
-        issues=[incident(body=body)],
+        issues=[{**incident(title=title), "body": body}],
+        pulls=[{"number": 12, "headRefOid": "head-12"}],
+        check_runs=_ended_incident_runs(12),
+    )
+
+    assert result.proc.returncode == 0, result.output
+    # Every check maps to run 200 here, so it is re-run once.
+    assert result.reruns == ["200"]
+    assert len(result.comments) == 1
+    names = ", ".join(f"`{check}`" for check in checks)
+    assert f"Re-ran the failed {names} jobs" in result.comments[0]["body"]
+
+
+def test_incident_that_names_no_check_warns_and_the_next_one_is_handled(tmp_path: Path):
+    result = run_workflow(
+        tmp_path,
+        issues=[
+            incident(number=1, title="[shared-ci] Rekor is down", body="It is down."),
+            incident(number=2),
+        ],
+        pulls=[{"number": 12, "headRefOid": "head-12"}],
+        check_runs=_ended_incident_runs(12),
+    )
+
+    assert result.proc.returncode == 0, result.output
+    assert "::warning::Incident #1 names no check" in result.output
+    assert "No open [shared-ci] incidents" not in result.output
+    assert result.reruns == ["200"]
+    assert len(result.comments) == 1
+    assert "hive-shared-ci-rerun-2 " in result.comments[0]["body"]
+
+
+TWO_CHECKS = incident(body="- Failing checks: `first`, `second`\n")
+
+
+def _named(name: str, started: str, conclusion: str, run_id: int) -> dict:
+    return {**_main_run(started, conclusion, run_id), "name": name}
+
+
+def test_pr_where_only_the_second_listed_check_failed_is_rerun(tmp_path: Path):
+    result = run_workflow(
+        tmp_path,
+        issues=[TWO_CHECKS],
         pulls=[{"number": 12, "headRefOid": "head-12"}],
         check_runs={
             "main": [
-                check_run(
-                    started="2026-12-11T12:00:00Z",
-                    completed="2026-12-11T12:10:00Z",
-                    conclusion="success",
-                    run_id=100,
-                )
+                _named("first", "2026-12-11T12:00:00Z", "success", 100),
+                _named("second", "2026-12-11T12:30:00Z", "success", 101),
             ],
             "head-12": [
-                check_run(
-                    started="2026-12-11T10:05:00Z",
-                    completed="2026-12-11T10:15:00Z",
-                    conclusion="failure",
-                    run_id=200,
-                )
+                _named("first", "2026-12-11T11:00:00Z", "success", 200),
+                # After "first" recovered, before "second" did.
+                _named("second", "2026-12-11T12:10:00Z", "failure", 201),
             ],
         },
     )
 
     assert result.proc.returncode == 0, result.output
-    assert result.reruns == ["200"]
+    assert result.reruns == ["201"]
     assert len(result.comments) == 1
-    assert f"Re-ran the failed `{check}` jobs" in result.comments[0]["body"]
+    body = result.comments[0]["body"]
+    assert "Re-ran the failed `second` jobs" in body
+    assert "(`second` passed on main at 2026-12-11T12:35:00Z)" in body
+
+
+def test_checks_in_different_runs_are_all_rerun_before_one_marker(tmp_path: Path):
+    result = run_workflow(
+        tmp_path,
+        issues=[TWO_CHECKS],
+        pulls=[{"number": 12, "headRefOid": "head-12"}],
+        check_runs={
+            "main": [_main_run("2026-12-11T12:00:00Z", "success", 100)],
+            "head-12": [
+                _named("first", "2026-12-11T11:00:00Z", "failure", 200),
+                _named("second", "2026-12-11T11:00:00Z", "failure", 201),
+            ],
+        },
+    )
+
+    assert result.proc.returncode == 0, result.output
+    assert result.reruns == ["200", "201"]
+    assert len(result.comments) == 1
+
+
+@pytest.mark.parametrize("second_on_main", ["failure", None], ids=["red", "never-ran"])
+def test_marker_waits_while_a_failed_check_has_not_recovered(
+    tmp_path: Path, second_on_main: str | None
+):
+    main = [_named("first", "2026-12-11T12:00:00Z", "success", 100)]
+    if second_on_main:
+        main.append(_named("second", "2026-12-11T12:00:00Z", second_on_main, 101))
+    result = run_workflow(
+        tmp_path,
+        issues=[TWO_CHECKS],
+        pulls=[
+            {"number": 12, "headRefOid": "head-12"},
+            {"number": 13, "headRefOid": "head-13"},
+        ],
+        check_runs={
+            "main": main,
+            "head-12": [
+                _named("first", "2026-12-11T11:00:00Z", "failure", 200),
+                _named("second", "2026-12-11T11:00:00Z", "failure", 201),
+            ],
+            # Only the recovered check failed here, so nothing is left to wait for.
+            "head-13": [_named("first", "2026-12-11T11:00:00Z", "failure", 202)],
+        },
+    )
+
+    assert result.proc.returncode == 0, result.output
+    assert result.reruns == ["200", "202"]
+    assert [comment["pr"] for comment in result.comments] == ["13"]
+
+
+def test_marker_waits_when_one_of_two_reruns_is_refused(tmp_path: Path):
+    result = run_workflow(
+        tmp_path,
+        issues=[TWO_CHECKS],
+        pulls=[{"number": 12, "headRefOid": "head-12"}],
+        check_runs={
+            "main": [_main_run("2026-12-11T12:00:00Z", "success", 100)],
+            "head-12": [
+                _named("first", "2026-12-11T11:00:00Z", "failure", 200),
+                _named("second", "2026-12-11T11:00:00Z", "failure", 201),
+            ],
+        },
+        refuse_rerun_ids=["200"],
+    )
+
+    assert result.proc.returncode == 0, result.output
+    assert "refused to re-run run 200" in result.output
+    assert result.reruns == ["201"]
+    assert result.comments == []
 
 
 def test_refused_rerun_warns_and_continues_with_the_next_pr(tmp_path: Path):
