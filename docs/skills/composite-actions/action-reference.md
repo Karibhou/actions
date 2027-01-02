@@ -621,7 +621,7 @@ with four numbered steps:
 
 1. **`cosign verify`** — image keyless signature (Sigstore)
 2. **`oras discover` + `oras pull`** — SBOM OCI referrer (CNCF ORAS, graduated), if attached to the image digest
-3. **`cosign verify-attestation --type https://spdx.dev/Document`** — GitHub SBOM attestation, if published for the image digest
+3. **`cosign verify-attestation --type https://spdx.dev/Document/v2.3`** — GitHub SBOM attestation, if published for the image digest
 4. **`gh attestation verify`** — SLSA Build L2 provenance (GitHub CLI) +
    `cosign verify-attestation --type slsaprovenance1` as the Sigstore path
 
@@ -631,6 +631,12 @@ referrer or a signed SBOM attestation even when the release asset lists packages
 inline-generated release SBOMs, best-effort `sign-and-publish` SBOM steps, or SBOMs exceeding
 GitHub's 16 MiB attestation cap). Keep steps 2 and 3 conditionally worded regardless of package
 count, and vary only the release-asset description when `total == 0`.
+
+**Keep the SPDX version in the step 3 `--type`:** `actions/attest` with `sbom-path` publishes the
+predicate type `https://spdx.dev/Document/v<version>`, taken from the SBOM's `spdxVersion`
+(`SPDX-2.3` gives `/v2.3`). `cosign verify-attestation` compares the type for exact equality, so the
+unversioned URI and the `spdx`/`spdxjson` aliases never match. If the SBOM generator moves to another
+SPDX version, change the `--type` with it.
 
 All install via `brew install cosign oras gh`. Do not use `slsa-verifier` here: its
 `--source-versioned-tag` needs a semver Git tag, but images are built from a branch and released

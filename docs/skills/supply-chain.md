@@ -246,9 +246,9 @@ To verify SLSA provenance for an image built via `reusable-build.yml` on GitHub-
 gh attestation verify oci://ghcr.io/projectbluefin/bluefin@<digest> --repo projectbluefin/bluefin
 ```
 
-Both attestation types should appear:
-- `sigstore/cosign/predicate/sbom` — GitHub SBOM attestation (from `actions/attest` + `sbom-path`)
-- `https://slsa.dev/provenance/v1` — SLSA Build L2 provenance (from `actions/attest-build-provenance`)
+The command checks one predicate type at a time; pick it with `--predicate-type`:
+- `https://slsa.dev/provenance/v1` (the default) — SLSA Build L2 provenance (from `actions/attest-build-provenance`)
+- `https://spdx.dev/Document/v2.3` — GitHub SBOM attestation (from `actions/attest` + `sbom-path`), if one was published for the digest
 
 ### Downstream enforcement policy
 

@@ -345,6 +345,13 @@ class TestSectionSupplyChain:
         md = self._call()
         assert "cosign verify" in md
 
+    def test_sbom_attestation_type_carries_the_spdx_version(self):
+        # actions/attest publishes `https://spdx.dev/Document/v2.3` and cosign
+        # compares predicate types exactly, so the bare URI never matches.
+        md = self._call()
+        assert "  --type https://spdx.dev/Document/v2.3 \\\n" in md
+        assert "https://spdx.dev/Document \\" not in md
+
     def test_contains_oras_command(self):
         md = self._call()
         assert "oras discover" in md

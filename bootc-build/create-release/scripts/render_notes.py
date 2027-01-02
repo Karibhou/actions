@@ -345,6 +345,10 @@ def _section_supply_chain(
     # release asset lists packages (e.g. inline-generated release SBOMs,
     # best-effort build steps, or SBOMs over GitHub's 16 MiB attestation cap),
     # so steps 2 and 3 always use conditional wording.
+    #
+    # Step 3's --type must equal the published predicate type exactly:
+    # actions/attest appends the SBOM's SPDX version (`/v2.3`), and cosign
+    # neither matches by prefix nor maps its `spdxjson` alias to that URI.
     if total:
         intro = (
             "This image is signed and attested, and an SPDX-JSON SBOM is attached to this\n"
@@ -420,7 +424,7 @@ was published for this image digest, verify it in the Sigstore transparency log.
 
 ```bash
 cosign verify-attestation \\
-  --type https://spdx.dev/Document \\
+  --type https://spdx.dev/Document/v2.3 \\
   --certificate-identity-regexp '{cert_regexp}' \\
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \\
   {image_at_digest} \\
